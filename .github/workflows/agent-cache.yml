@@ -1,0 +1,62 @@
+name: agent-cache
+
+# Reusable workflow: fill the dependency, build and Semgrep caches from the default branch.
+# GitHub only lets a PR read caches made on its own branch or on the default branch, so without
+# this every new PR compiles from scratch. Called from each project's .github/workflows/agent.yml.
+
+on:
+  workflow_call:
+    inputs:
+      pipeline_repo:
+        description: owner/name of this agent-pipeline repo
+        type: string
+        required: true
+      pipeline_ref:
+        type: string
+        default: v1
+      config_path:
+        type: string
+        default: .agent-pipeline.yml
+    secrets:
+      PIPELINE_REPO_TOKEN:
+        description: Only needed if the agent-pipeline repo is private
+        required: false
+
+env:
+  PIPE: .agent-pipeline-src/scripts/pipeline.py
+
+jobs:
+  warm:
+    runs-on: ubuntu-latest       # must match the gates job, or its cache keys won't match
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.pipeline_repo }}
+          ref: ${{ inputs.pipeline_ref }}
+          path: .agent-pipeline-src
+          token: ${{ secrets.PIPELINE_REPO_TOKEN || github.token }}
+      - run: printf '.agent-work/\n.agent-pipeline-src/\n' >> .git/info/exclude
+
+      - id: cfg
+        run: python3 "$PIPE" config --path "${{ inputs.config_path }}"
+
+      - uses: ./.agent-pipeline-src/actions/setup-toolchain
+        with:
+          language: ${{ steps.cfg.outputs.language }}
+          version: ${{ steps.cfg.outputs.version }}
+          setup: ${{ steps.cfg.outputs.setup }}
+
+      - name: Cache security tools
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/agent-semgrep              # same path and key as agent-review.yml
+          key: agent-semgrep-${{ runner.os }}-v1
+
+      - name: Build everything the gates need
+        run: python3 "$PIPE" warm

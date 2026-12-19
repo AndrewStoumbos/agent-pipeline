@@ -61,7 +61,7 @@ issue labeled "agent:build"           PR opened / pushed by a human
   are disallowed.
 - **Gates before the reviewer.** Format, lint, type checks, tests and security scans run
   first. If they fail, the reviewer is skipped (saving tokens) and the failures go straight back
-  to the builder.
+  to the builder. Your gates run in order; the security scans run alongside them.
 - **Structured review.** The reviewer returns JSON matching `schemas/review.json`
   (file, line, severity, category, issue, suggestion). Comments on changed lines are posted
   inline; general comments (line `0`, file `(general)`) go in the review summary. If the
@@ -207,6 +207,9 @@ Templates: `python`, `node`, `go`, `rust`, `java`, `dotnet`, `cpp`, and `cpp-nod
 2. In that file, replace every `__PIPELINE_REPO__` with `YOUR-USER/agent-pipeline` and every
    `__PIPELINE_REF__` with `v1`.
 3. Copy the matching `templates/configs/<language>.yml` to `<project>/.agent-pipeline.yml`.
+
+If your default branch isn't `main` or `master`, also change it under `push: branches:` in
+`agent.yml`. Otherwise the caches are never filled and every PR builds from scratch.
 
 ### Then, for either option
 
@@ -364,10 +367,14 @@ GitHub-hosted runners are fresh machines every run, so the pipeline caches the s
   project has a lockfile.
 - **Semgrep:** installed once into a cached folder.
 
-Caches flow **from the default branch down to PRs**. A build run (started by labeling an issue)
-runs on the default branch and fills the cache for every later PR. Review and fix rounds inside
-a PR reuse it. Expect the first run after a dependency change to be slower. GitHub clears
-caches that go unused for 7 days.
+Caches flow **from the default branch down to PRs**; one PR can't read another PR's cache. So
+every push to the default branch (including each merge) starts the **cache** job, which runs your
+gates there and saves the result for later PRs. It uses no Claude tokens, but it does use Actions
+minutes on private repos. Expect a slower run after a dependency or compiler update, or when the
+project has been idle: GitHub clears caches that go unused for 7 days.
+
+To check it works, open a PR's **gates** job: the toolchain step should say `Cache restored`, not
+`No cache found`. Each gate's log heading also shows how long it took.
 
 Still done every run, but quick: installing Claude Code itself and pulling the gitleaks image.
 
@@ -390,6 +397,10 @@ running the old version even though `main` looks right.
 
 To re-test after an update, start a **fresh** run (re-add the issue label, or close and reopen
 the PR) rather than "Re-run jobs".
+
+**Projects set up before the `cache` job existed** need their `agent.yml` updated from
+`templates/agent.yml` (the `push:` trigger, the `concurrency` group and the `cache` job). Move
+`v1` first, because the new file refers to a workflow the old tag doesn't have.
 
 For breaking changes, create a `v2` tag instead and move projects over one at a time.
 
@@ -420,6 +431,7 @@ For breaking changes, create a `v2` tag instead and move projects over one at a 
 
 ```
 .github/workflows/agent-build.yml   reusable: builder (mode build | fix)
+.github/workflows/agent-cache.yml   reusable: fill the caches from the default branch
 .github/workflows/agent-review.yml  reusable: prepare → gates → review → finalize
 actions/setup-toolchain/            composite action: language toolchain, caches, project setup
 prompts/                            builder.md, fixer.md, reviewer.md

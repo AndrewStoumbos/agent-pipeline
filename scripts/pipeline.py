@@ -7,6 +7,7 @@ Subcommands:
   task         Write the builder's task file from a GitHub issue
   render       Fill a prompt template with {{VARS}} taken from TPL_* env vars
   gates        Run the project's deterministic gates (lint/test/security)
+  warm         Run the gates on the default branch to fill the caches PRs read
   post-gates   Post the gate failure report on the PR
   post-review  Turn the reviewer's structured output into a PR review
   status       Set the agent-review commit status
@@ -24,8 +25,10 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 MARKER = "<!-- agent-pipeline:round -->"
@@ -298,9 +301,18 @@ def cmd_render(a):
 
 # -------------------------------------------------------------------------- gates
 
-def run_gate(name: str, cmd: str, timeout: int) -> dict:
-    print(f"::group::gate: {name}")
-    print(f"$ {cmd}")
+# The venv lives in a cached folder (see agent-review.yml and agent-cache.yml), so this installs once.
+SEMGREP_INSTALL = (
+    "export SEMGREP_ENABLE_VERSION_CHECK=0; V=\"$HOME/.cache/agent-semgrep\"; "
+    "\"$V/bin/semgrep\" --version >/dev/null 2>&1 || "
+    "{ rm -rf \"$V\"; python3 -m venv \"$V\" && \"$V/bin/pip\" install -q semgrep >/dev/null; }"
+)
+
+
+def run_gate(gate: dict) -> dict:
+    """Run one gate without printing, so gates can run side by side; see report_gate."""
+    name, cmd, timeout = gate["name"], gate["run"], int(gate.get("timeout", 1200))
+    start = time.monotonic()
     try:
         res = subprocess.run(
             ["bash", "-o", "pipefail", "-c", cmd],
@@ -311,38 +323,53 @@ def run_gate(name: str, cmd: str, timeout: int) -> dict:
         code = 124
         output = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         output += f"\n[timed out after {timeout}s]"
+    return {"name": name, "run": cmd, "exit_code": code, "passed": code == 0,
+            "seconds": round(time.monotonic() - start), "output": output}
+
+
+def report_gate(result: dict) -> dict:
+    """Print a finished gate as one log group and swap its full output for the tail."""
+    print(f"::group::gate: {result['name']} ({result['seconds']}s)")
+    print(f"$ {result['run']}")
+    output = result.pop("output")
     print(output)
-    print("::endgroup::")
-    tail = "\n".join(output.splitlines()[-GATE_OUTPUT_TAIL:])
-    return {"name": name, "run": cmd, "exit_code": code, "passed": code == 0, "output_tail": tail}
+    print("::endgroup::", flush=True)
+    result["output_tail"] = "\n".join(output.splitlines()[-GATE_OUTPUT_TAIL:])
+    return result
 
 
 def cmd_gates(a):
     cfg = json.loads((WORK / "config.json").read_text())
-    gates = list(cfg["gates"])
+    security = []
     sec = cfg.get("security") or {}
     base = a.base_sha
     # Exposed to every gate so monorepo gates can skip parts of the tree the PR didn't touch:
     #   git diff --quiet "$AGENT_BASE_SHA...HEAD" -- backend/ || <run backend checks>
     os.environ["AGENT_BASE_SHA"] = base
     if sec.get("semgrep"):
-        gates.append({
+        security.append({
             "name": "semgrep (changed code only)",
-            # The venv lives in a cached folder (see agent-review.yml), so this installs once.
-            "run": "export SEMGREP_ENABLE_VERSION_CHECK=0; V=\"$HOME/.cache/agent-semgrep\"; "
-                   "\"$V/bin/semgrep\" --version >/dev/null 2>&1 || "
-                   "{ rm -rf \"$V\"; python3 -m venv \"$V\" && \"$V/bin/pip\" install -q semgrep >/dev/null; } && "
-                   f"\"$V/bin/semgrep\" scan --config p/default --error --metrics off --quiet "
-                   f"--baseline-commit {base} --exclude .agent-work --exclude .agent-pipeline-src",
+            # --baseline-commit does `git reset --hard <base>` in the folder it scans. It must get
+            # its own worktree, or the project gates running beside it would test the base commit.
+            "run": f"{SEMGREP_INSTALL} && "
+                   "D=\"$(mktemp -d)\" && git worktree add -q --detach \"$D\" HEAD && "
+                   "trap 'git worktree remove --force \"$D\"' EXIT && "
+                   "(cd \"$D\" && \"$V/bin/semgrep\" scan --config p/default --error --metrics off --quiet "
+                   f"--baseline-commit {base})",
         })
     if sec.get("gitleaks"):
-        gates.append({
+        security.append({
             "name": "gitleaks (new commits only)",
             "run": "docker run --rm -v \"$PWD:/repo\" -w /repo ghcr.io/gitleaks/gitleaks:latest "
                    f"git . --log-opts='{base}..HEAD' --no-banner --redact",
         })
 
-    results = [run_gate(g["name"], g["run"], int(g.get("timeout", 1200))) for g in gates]
+    # Project gates stay in order: they share build output and may depend on each other.
+    # The security scans only read committed code, so they run in the background meanwhile.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        scans = [pool.submit(run_gate, g) for g in security]
+        results = [report_gate(run_gate(g)) for g in cfg["gates"]]
+        results += [report_gate(s.result()) for s in scans]
     passed = all(r["passed"] for r in results)
     WORK.mkdir(exist_ok=True)
     (WORK / "gates.json").write_text(json.dumps(results, indent=2))
@@ -360,6 +387,22 @@ def cmd_gates(a):
     if not results:
         print("::warning::No gates configured.")
     print(f"Gates {'passed' if passed else 'FAILED'}")
+
+
+def cmd_warm(a):
+    cfg = json.loads((WORK / "config.json").read_text())
+    # Compare against the first commit so gates that skip unchanged folders still build them all.
+    os.environ["AGENT_BASE_SHA"] = subprocess.run(
+        ["git", "rev-list", "--max-parents=0", "HEAD"], check=True, capture_output=True, text=True,
+    ).stdout.split()[0]
+    gates = list(cfg["gates"])
+    if (cfg.get("security") or {}).get("semgrep"):
+        gates.append({"name": "install semgrep", "run": SEMGREP_INSTALL})
+    for g in gates:
+        result = report_gate(run_gate(g))
+        if not result["passed"]:
+            # Exit 0 anyway: a failed job would throw the caches away.
+            print(f"::warning::{g['name']} fails on the default branch, so it will fail on every PR too")
 
 
 def cmd_post_gates(a):
@@ -573,6 +616,8 @@ def main():
     s = sub.add_parser("task"); s.add_argument("--issue", type=int, required=True); s.set_defaults(fn=cmd_task)
     s = sub.add_parser("render"); s.add_argument("--template", required=True); s.add_argument("--out"); s.set_defaults(fn=cmd_render)
     s = sub.add_parser("gates"); s.add_argument("--base-sha", required=True); s.set_defaults(fn=cmd_gates)
+
+    s = sub.add_parser("warm"); s.set_defaults(fn=cmd_warm)
 
     s = sub.add_parser("post-gates")
     s.add_argument("--pr", type=int, required=True); s.add_argument("--round", type=int, required=True)
