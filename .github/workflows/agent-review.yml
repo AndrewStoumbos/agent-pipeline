@@ -148,7 +148,6 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-      id-token: write
     outputs:
       verdict: ${{ steps.post.outputs.verdict }}
     env:

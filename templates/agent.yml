@@ -23,13 +23,7 @@ on:
         type: string
         default: ""
 
-permissions:
-  contents: write
-  pull-requests: write
-  issues: write
-  actions: write
-  statuses: write
-  id-token: write
+permissions: {}                       # each job below gets only what it needs
 
 concurrency:
   group: agent-${{ github.event.pull_request.number || inputs.pr_number || github.event.issue.number || 'cache' }}
@@ -38,6 +32,8 @@ concurrency:
 jobs:
   cache:
     if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+    permissions:
+      contents: read
     uses: __PIPELINE_REPO__/.github/workflows/agent-cache.yml@__PIPELINE_REF__
     with:
       pipeline_repo: __PIPELINE_REPO__
@@ -47,16 +43,29 @@ jobs:
 
   build:
     if: github.event_name == 'issues' && github.event.label.name == 'agent:build'
+    permissions:
+      contents: write                 # push the agent's branch
+      pull-requests: write
+      issues: write
+      actions: write                  # start the review afterwards
     uses: __PIPELINE_REPO__/.github/workflows/agent-build.yml@__PIPELINE_REF__
     with:
       mode: build
       issue_number: ${{ github.event.issue.number }}
       pipeline_repo: __PIPELINE_REPO__
       pipeline_ref: __PIPELINE_REF__
-    secrets: inherit
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      PIPELINE_REPO_TOKEN: ${{ secrets.PIPELINE_REPO_TOKEN }}
 
   fix:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'fix'
+    permissions:
+      contents: write                 # push the agent's branch
+      pull-requests: write
+      issues: write
+      actions: write                  # start the review afterwards
     uses: __PIPELINE_REPO__/.github/workflows/agent-build.yml@__PIPELINE_REF__
     with:
       mode: fix
@@ -65,16 +74,28 @@ jobs:
       feedback_run_id: ${{ inputs.feedback_run_id }}
       pipeline_repo: __PIPELINE_REPO__
       pipeline_ref: __PIPELINE_REF__
-    secrets: inherit
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      PIPELINE_REPO_TOKEN: ${{ secrets.PIPELINE_REPO_TOKEN }}
 
   review:
     if: >-
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         && github.event.pull_request.user.login != 'github-actions[bot]')
       || (github.event_name == 'workflow_dispatch' && inputs.mode == 'review')
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      actions: write                  # start the fixer
+      statuses: write                 # the agent-review status
     uses: __PIPELINE_REPO__/.github/workflows/agent-review.yml@__PIPELINE_REF__
     with:
       pr_number: ${{ fromJSON(format('{0}', github.event.pull_request.number || inputs.pr_number)) }}
       pipeline_repo: __PIPELINE_REPO__
       pipeline_ref: __PIPELINE_REF__
-    secrets: inherit
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      PIPELINE_REPO_TOKEN: ${{ secrets.PIPELINE_REPO_TOKEN }}

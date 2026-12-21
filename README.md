@@ -402,6 +402,10 @@ the PR) rather than "Re-run jobs".
 `templates/agent.yml` (the `push:` trigger, the `concurrency` group and the `cache` job). Move
 `v1` first, because the new file refers to a workflow the old tag doesn't have.
 
+**To pin a project to one exact version** (worth doing if it handles sensitive data), replace every
+`v1` in its `agent.yml` with a full commit SHA, in both the `uses:` and `pipeline_ref:` lines. The
+two must match. Moving `v1` then no longer affects that project; update it by changing the SHA.
+
 For breaking changes, create a `v2` tag instead and move projects over one at a time.
 
 ---
